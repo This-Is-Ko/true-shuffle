@@ -259,6 +259,18 @@ def find_shuffle_lock(user_id, lock_key):
     )
 
 
+def renew_shuffle_lock(user_id, lock_key, task_id, ttl_seconds):
+    """
+    Extend the lock only when it is still owned by the given task.
+    Returns False when the task no longer owns it.
+    """
+    result = mongo.db[SHUFFLE_LOCKS_COLLECTION].update_one(
+        {"_id": shuffle_lock_id(user_id, lock_key), "task_id": task_id},
+        {"$set": {"expires_at": datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)}}
+    )
+    return result.matched_count > 0
+
+
 def release_shuffle_lock(user_id, lock_key, task_id):
     """Release the lock only when it is still owned by the given task."""
     return mongo.db[SHUFFLE_LOCKS_COLLECTION].delete_one(

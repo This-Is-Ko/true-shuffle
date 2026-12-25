@@ -1,11 +1,20 @@
+import threading
+
 from tests import env_patch # noqa: F401
 
+from flask import Flask
 from spotipy import Spotify
 from database import database
 
 from tests.functional.helpers.mock_requests import *
 from tests.functional.helpers.mock_responses import *
-from tasks.playlist_tasks import shuffle_playlist, create_playlist_from_liked_tracks, update_track_statistics
+from tasks.playlist_tasks import (
+    shuffle_playlist,
+    create_playlist_from_liked_tracks,
+    update_track_statistics,
+    renew_shuffle_lock_until_stopped,
+)
+from utils.constants import SHUFFLE_LOCK_RENEW_INTERVAL_SECONDS, SHUFFLE_LOCK_TTL_SECONDS
 
 SHUFFLED_PLAYLIST_PREFIX = "[Shuffled] "
 LIKED_TRACKS_PLAYLIST_ID = "likedTracks"
@@ -97,6 +106,7 @@ def test_shuffle_playlist_shuffled_playlist_exists_success(mocker, env_patch):
     # The task fetches tracks for the source playlist, then the reuse path fetches
     # the tracks of the existing shuffled playlist. Each fetch pages until it hits
     # an empty page, so provide a populated page followed by an empty one per fetch.
+    # Finally the reuse path checks the length of the cleared playlist.
     mocker.patch.object(
         Spotify,
         "playlist_items",
@@ -105,6 +115,7 @@ def test_shuffle_playlist_shuffled_playlist_exists_success(mocker, env_patch):
             empty_all_user_playlists_response_sample,
             mock_tracks_response,
             empty_all_user_playlists_response_sample,
+            {"total": 0},
         ],
     )
     mocker.patch.object(Spotify, "current_user_playlists", return_value=all_user_playlists_response_sample)
@@ -170,7 +181,9 @@ def test_shuffle_playlist_playlist_tracks_empty_failure(mocker, env_patch):
 
     response = shuffle_playlist(spotify_auth_sample, "playlist_id", "playlist_name")
 
+    assert response["status"] == "error"
     assert response["error"] == "No tracks found for playlist playlist_id"
+    assert response["error_code"] == "no_tracks"
 
 
 def test_shuffle_playlist_records_success_event(mocker, env_patch):
@@ -280,6 +293,7 @@ def test_screate_playlist_from_liked_tracks_tracks_empty_failure(mocker, env_pat
 
     response = create_playlist_from_liked_tracks(spotify_auth_sample, "playlist_name")
 
+    assert response["status"] == "error"
     assert response["error"] == "No tracks found for user's liked songs"
 
 
@@ -374,3 +388,57 @@ def test_update_track_statistics_empty_tracks_success(mocker, env_patch):
 
     response = update_track_statistics("test_user", test_tracks)
     assert response == 0
+
+
+############ shuffle lock renewal ################
+
+
+def test_lock_is_renewed_until_the_shuffle_stops(mocker):
+    stop_event = mocker.Mock()
+    stop_event.wait.side_effect = [False, False, True]
+    # A failed renewal must not end the renewals
+    mock_renew = mocker.patch.object(database, "renew_shuffle_lock", side_effect=[Exception("mongo down"), True])
+
+    renew_shuffle_lock_until_stopped(stop_event, "user_id", "lock_key", "task_id")
+
+    assert mock_renew.call_count == 2
+    mock_renew.assert_called_with("user_id", "lock_key", "task_id", SHUFFLE_LOCK_TTL_SECONDS)
+    assert SHUFFLE_LOCK_RENEW_INTERVAL_SECONDS < SHUFFLE_LOCK_TTL_SECONDS
+
+
+def test_lock_renewal_stops_when_lock_is_lost(mocker):
+    stop_event = mocker.Mock()
+    stop_event.wait.return_value = False
+    mock_renew = mocker.patch.object(database, "renew_shuffle_lock", return_value=False)
+
+    renew_shuffle_lock_until_stopped(stop_event, "user_id", "lock_key", "task_id")
+
+    assert mock_renew.call_count == 1
+
+
+def test_shuffle_playlist_renews_its_lock_while_running(mocker, env_patch):
+    renewed = threading.Event()
+    mocker.patch("tasks.playlist_tasks.SHUFFLE_LOCK_RENEW_INTERVAL_SECONDS", 0.01)
+    mock_renew = mocker.patch.object(
+        database, "renew_shuffle_lock", side_effect=lambda *args: renewed.set() or True)
+    mocker.patch.object(database, "release_shuffle_lock", return_value=None)
+    mocker.patch.object(database, "insert_shuffle_event", return_value=None)
+    was_renewed = []
+
+    def slow_read(*args, **kwargs):
+        was_renewed.append(renewed.wait(5))
+        return []
+
+    mocker.patch("tasks.playlist_tasks.create_spotify_client")
+    mocker.patch("utils.util.get_tracks_from_playlist", side_effect=slow_read)
+
+    shuffle_playlist.push_request(id="task_id")
+    try:
+        with Flask("test").app_context():
+            shuffle_playlist.run(
+                {**spotify_auth_sample, "user_id": "user_id"}, LIKED_TRACKS_PLAYLIST_ID, "Liked Tracks")
+    finally:
+        shuffle_playlist.pop_request()
+
+    assert was_renewed == [True]
+    assert mock_renew.call_args[0][:3] == ("user_id", "[Shuffled] Liked Tracks", "task_id")

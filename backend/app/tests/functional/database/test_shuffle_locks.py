@@ -57,3 +57,15 @@ def test_release_shuffle_lock_only_deletes_owned_lock(shuffle_locks):
     shuffle_locks.delete_one.assert_called_once_with(
         {"_id": LOCK_ID, "task_id": "task-1"}
     )
+
+
+def test_renew_shuffle_lock_only_extends_owned_lock(shuffle_locks):
+    shuffle_locks.update_one.return_value.matched_count = 1
+
+    assert database.renew_shuffle_lock("user_id", LOCK_KEY, "task-1", 900) is True
+    query, update = shuffle_locks.update_one.call_args[0]
+    assert query == {"_id": LOCK_ID, "task_id": "task-1"}
+    assert list(update["$set"]) == ["expires_at"]
+
+    shuffle_locks.update_one.return_value.matched_count = 0
+    assert database.renew_shuffle_lock("user_id", LOCK_KEY, "task-1", 900) is False

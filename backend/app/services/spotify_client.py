@@ -9,6 +9,11 @@ load_dotenv()
 # Spotify API requests can be slow when handling large playlist operations
 SPOTIFY_REQUESTS_TIMEOUT = 30
 
+# Only let spotipy retry rate limits. It would otherwise blindly resend writes that
+# failed with a 5xx, which can duplicate tracks, and report them as a 429.
+# utils.util.call_with_retry handles server errors instead.
+SPOTIFY_STATUS_FORCELIST = (429,)
+
 
 def create_auth_manager(current_app):
     return SpotifyOAuth(requests_session=False,
@@ -41,4 +46,5 @@ def create_auth_manager_with_token_dict(current_app, spotify_auth_dict: dict):
 
 def create_spotify_client(current_app, spotify_auth_dict) -> Spotify:
     auth_manager = create_auth_manager_with_token_dict(current_app, spotify_auth_dict)
-    return Spotify(auth_manager=auth_manager, requests_timeout=SPOTIFY_REQUESTS_TIMEOUT)
+    return Spotify(auth_manager=auth_manager, requests_timeout=SPOTIFY_REQUESTS_TIMEOUT,
+                   status_forcelist=SPOTIFY_STATUS_FORCELIST)

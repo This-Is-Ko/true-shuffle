@@ -31,6 +31,16 @@ def test_get_celery_task_state_maps_error_result_to_failure(mocker, env_patch): 
         mock_result.forget.assert_called_once()
 
 
+def test_get_celery_task_state_always_sends_error_code_on_failure(mocker, env_patch):  # noqa: F811
+    with app.app_context():
+        _mock_async_result(mocker, {"status": "error", "error": "No user found"})
+
+        response = get_celery_task_state(SpotifyAuth(user_id="user_id"), "task_id", "Shuffle playlist")
+
+        assert response["state"] == "FAILURE"
+        assert response["error_code"] == "task_failed"
+
+
 def test_get_celery_task_state_keeps_successful_result(mocker, env_patch):  # noqa: F811
     with app.app_context():
         _mock_async_result(mocker, {

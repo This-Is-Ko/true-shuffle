@@ -71,6 +71,13 @@ const ShareLikedTracksPage = ({ isAuth, loginUri }) => {
         // Reset correlation ID for share operation when starting new share
         resetCorrelationId(OPERATION_TYPES.SHARE);
         
+        // Clear the previous attempt, which turns polling off when it ends
+        setCreateLikedPlaylistTaskId("");
+        setCreateLikedPlaylistState("");
+        setCreateLikedPlaylistStateMessage("");
+        setAttemptCount(0);
+        setPolling(true);
+
         // Call create liked tracks playlist
         setIsLoading(true);
         apiClient

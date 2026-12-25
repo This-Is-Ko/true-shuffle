@@ -1,9 +1,11 @@
 from flask import Flask
 import pytest
+import requests
 from tests import env_patch
 
 from spotipy import Spotify
 from spotipy.exceptions import SpotifyException
+from spotipy.oauth2 import SpotifyOauthError
 from database import database
 
 from tests.functional.helpers.mock_requests import *
@@ -167,7 +169,7 @@ def test_add_tracks_with_retry_retries_then_succeeds(mocker, env_patch):
     with app.app_context():
         mocker.patch("utils.util.time.sleep", return_value=None)
         mock_spotify = mocker.Mock()
-        mock_spotify.playlist_add_items.side_effect = [Exception("timeout"), {"snapshot_id": "snapshot_0"}]
+        mock_spotify.playlist_add_items.side_effect = [requests.exceptions.ReadTimeout("timeout"), {"snapshot_id": "snapshot_0"}]
 
         response = add_tracks_with_retry(mock_spotify, "playlist_id", ["spotify:track:sometrack0"])
 
@@ -179,7 +181,7 @@ def test_add_tracks_with_retry_raises_after_max_attempts(mocker, env_patch):
     with app.app_context():
         mocker.patch("utils.util.time.sleep", return_value=None)
         mock_spotify = mocker.Mock()
-        mock_spotify.playlist_add_items.side_effect = Exception("persistent error")
+        mock_spotify.playlist_add_items.side_effect = requests.exceptions.ConnectionError("persistent error")
 
         try:
             add_tracks_with_retry(mock_spotify, "playlist_id", ["spotify:track:sometrack0"], max_attempts=3)
@@ -326,6 +328,7 @@ def test_create_new_playlist_validation_failure_logs_validate_operation(mocker, 
 
 def test_create_new_playlist_create_failure_logs_create_operation(mocker, env_patch):
     with app.app_context():
+        mocker.patch("utils.util.time.sleep")
         mock_log = mocker.patch("utils.util.logOperationFailure")
         mocker.patch.object(Spotify, "me", return_value=mock_user_details_response)
         mocker.patch.object(Spotify, "user_playlist_create", side_effect=SpotifyException(500, -1, "server error"))
@@ -361,7 +364,8 @@ def test_reuse_existing_playlist_clear_failure_logs_clear_operation(mocker, env_
 
         response = reuse_existing_playlist_with_updated_tracks(None, Spotify(), "shuffled_playlist_id", SPOTIFY_PLAYLIST_URL, sample_tracks_list)
 
-        assert response["error"] == "Unable to clear existing playlist before adding new tracks"
+        assert response["error"].startswith("Unable to clear existing playlist before adding new tracks: http status: 403")
+        assert response["error_code"] == "playlist_not_cleared"
         assert mock_log.call_args[0][0] == "clear_existing_playlist"
         assert mock_log.call_args[1]["playlist_id"] == "shuffled_playlist_id"
         assert mock_log.call_args[1]["batch_index"] == 0
@@ -429,7 +433,7 @@ def test_reuse_existing_playlist_trims_tracks_to_remaining_capacity(mocker, env_
         mocker.patch.object(Spotify, "me", return_value=mock_user_details_response)
         mocker.patch("utils.util.get_tracks_from_playlist", return_value=[{"uri": "spotify:track:existing"}])
         mocker.patch.object(Spotify, "playlist_remove_all_occurrences_of_items", return_value=None)
-        mocker.patch.object(Spotify, "playlist", return_value={"tracks": {"total": 9997}})
+        mocker.patch.object(Spotify, "playlist_items", return_value={"total": 9997})
         mock_add = mocker.patch("utils.util.add_tracks_with_retry", return_value=playlist_add_items_response)
 
         tracks_to_add = [f"spotify:track:new{i}" for i in range(5)]
@@ -449,7 +453,7 @@ def test_reuse_existing_playlist_fails_when_no_capacity_remains(mocker, env_patc
         mocker.patch.object(Spotify, "me", return_value=mock_user_details_response)
         mocker.patch("utils.util.get_tracks_from_playlist", return_value=[{"uri": "spotify:track:existing"}])
         mocker.patch.object(Spotify, "playlist_remove_all_occurrences_of_items", return_value=None)
-        mocker.patch.object(Spotify, "playlist", return_value={"tracks": {"total": 10000}})
+        mocker.patch.object(Spotify, "playlist_items", return_value={"total": 10000})
         mock_add = mocker.patch("utils.util.add_tracks_with_retry", return_value=playlist_add_items_response)
 
         response = reuse_existing_playlist_with_updated_tracks(
@@ -460,3 +464,178 @@ def test_reuse_existing_playlist_fails_when_no_capacity_remains(mocker, env_patc
         mock_add.assert_not_called()
 
 
+############ retrying transient Spotify failures ################
+
+
+NOT_FOUND = SpotifyException(404, -1, "Resource not found")
+BAD_GATEWAY = SpotifyException(502, -1, "Bad gateway")
+
+
+def test_get_tracks_from_playlist_retries_timeout_and_counts_skipped_items(mocker, env_patch):
+    with app.app_context():
+        mocker.patch("utils.util.time.sleep")
+        mocker.patch("utils.util.update_task_progress")
+        mock_log = mocker.patch("utils.util.logInfo")
+        page = {"items": [
+            {"track": {"uri": "spotify:track:a", "name": "a", "id": "a", "artists": []}},
+            {"track": None},
+            {"track": {"uri": "spotify:local:b", "name": "b", "id": None}},
+        ]}
+        mock_get = mocker.patch.object(
+            Spotify, "current_user_saved_tracks",
+            side_effect=[requests.exceptions.ReadTimeout("timed out"), page, {"items": []}])
+
+        all_tracks = get_tracks_from_playlist(None, Spotify(), "likedTracks")
+
+        assert [track["uri"] for track in all_tracks] == ["spotify:track:a"]
+        assert mock_get.call_count == 3
+        mock_log.assert_called_once_with("Skipped 2 unavailable or local item(s) in playlist likedTracks")
+
+
+def test_get_tracks_from_playlist_does_not_retry_missing_source_playlist(mocker, env_patch):
+    with app.app_context():
+        mock_get = mocker.patch.object(Spotify, "playlist_items", side_effect=NOT_FOUND)
+
+        with pytest.raises(SpotifyException):
+            get_tracks_from_playlist(None, Spotify(), "playlist_id")
+
+        assert mock_get.call_count == 1
+
+
+def test_reuse_existing_playlist_retries_not_found_when_clearing(mocker, env_patch):
+    with app.app_context():
+        mocker.patch("utils.util.time.sleep")
+        mocker.patch("utils.util.update_task_progress")
+        mocker.patch.object(Spotify, "me", return_value=mock_user_details_response)
+        mocker.patch("utils.util.get_tracks_from_playlist", return_value=[{"uri": "spotify:track:existing"}])
+        mock_remove = mocker.patch.object(
+            Spotify, "playlist_remove_all_occurrences_of_items", side_effect=[NOT_FOUND, NOT_FOUND, None])
+        mocker.patch.object(Spotify, "playlist_items", return_value={"total": 0})
+        mocker.patch.object(Spotify, "playlist_add_items", return_value=playlist_add_items_response)
+
+        response = reuse_existing_playlist_with_updated_tracks(
+            None, Spotify(), "shuffled_playlist_id", SPOTIFY_PLAYLIST_URL, sample_tracks_list)
+
+        assert response["status"] == "success"
+        assert mock_remove.call_count == 3
+
+
+def test_add_tracks_with_retry_stops_after_six_attempts(mocker, env_patch):
+    with app.app_context():
+        mock_sleep = mocker.patch("utils.util.time.sleep")
+        mock_spotify = mocker.Mock()
+        mock_spotify.playlist_add_items.side_effect = BAD_GATEWAY
+
+        with pytest.raises(SpotifyException):
+            add_tracks_with_retry(mock_spotify, "playlist_id", sample_tracks_list)
+
+        assert mock_spotify.playlist_add_items.call_count == 6
+        assert [call.args[0] for call in mock_sleep.call_args_list] == [1, 2, 4, 8, 16]
+
+
+def test_add_tracks_with_retry_does_not_resend_tracks_already_added(mocker, env_patch):
+    with app.app_context():
+        mocker.patch("utils.util.time.sleep")
+        mock_spotify = mocker.Mock()
+        mock_spotify.playlist_add_items.side_effect = requests.exceptions.ReadTimeout("timed out")
+        mock_spotify.playlist_items.return_value = {"total": 103}
+
+        response = add_tracks_with_retry(mock_spotify, "playlist_id", sample_tracks_list, expected_total=103)
+
+        assert "snapshot_id" in response
+        assert mock_spotify.playlist_add_items.call_count == 1
+
+
+def test_add_tracks_with_retry_resends_only_once_length_is_known(mocker, env_patch):
+    with app.app_context():
+        mocker.patch("utils.util.time.sleep")
+        mock_spotify = mocker.Mock()
+        mock_spotify.playlist_add_items.side_effect = [NOT_FOUND, playlist_add_items_response]
+        # The first length check fails too, so it is unknown whether the tracks were added
+        mock_spotify.playlist_items.side_effect = [BAD_GATEWAY, {"total": 100}]
+
+        response = add_tracks_with_retry(mock_spotify, "playlist_id", sample_tracks_list, expected_total=103)
+
+        assert response == playlist_add_items_response
+        assert mock_spotify.playlist_add_items.call_count == 2
+        assert mock_spotify.playlist_items.call_count == 2
+
+
+def test_add_all_tracks_to_playlist_expected_total_includes_leftover_items(mocker, env_patch):
+    with app.app_context():
+        mocker.patch("utils.util.update_task_progress")
+        mock_add = mocker.patch("utils.util.add_tracks_with_retry", return_value=playlist_add_items_response)
+        tracks = [f"spotify:track:new{i}" for i in range(150)]
+
+        add_all_tracks_to_playlist(
+            None, Spotify(), tracks, "user_id", SPOTIFY_PLAYLIST_URL, "playlist_id", False, existing_total=7)
+
+        assert [call.kwargs["expected_total"] for call in mock_add.call_args_list] == [107, 157]
+
+
+def test_create_new_playlist_does_not_retry_timed_out_create(mocker, env_patch):
+    with app.app_context():
+        mocker.patch.object(Spotify, "me", return_value=mock_user_details_response)
+        mock_create = mocker.patch.object(
+            Spotify, "user_playlist_create", side_effect=requests.exceptions.ReadTimeout("timed out"))
+
+        response = create_new_playlist_with_tracks(None, Spotify(), "name", False, "description", sample_tracks_list)
+
+        assert response["status"] == "error"
+        assert mock_create.call_count == 1
+
+
+def test_add_all_tracks_does_not_skip_batch_after_earlier_batch_was_added_twice(mocker, env_patch):
+    with app.app_context():
+        mocker.patch("utils.util.time.sleep")
+        mocker.patch("utils.util.update_task_progress")
+        tracks = [f"spotify:track:new{i}" for i in range(200)]
+        playlist = []
+        late_writes = []
+        calls = []
+
+        def add_items(playlist_id, batch):
+            calls.append(batch)
+            if len(calls) == 1:
+                # Times out, and is only applied after the batch has been sent again
+                late_writes.extend(batch)
+                raise requests.exceptions.ReadTimeout("timed out")
+            if len(calls) == 3:
+                raise BAD_GATEWAY
+            playlist.extend(batch)
+            playlist.extend(late_writes)
+            late_writes.clear()
+            return playlist_add_items_response
+
+        mock_spotify = mocker.Mock()
+        mock_spotify.playlist_add_items.side_effect = add_items
+        mock_spotify.playlist_items.side_effect = lambda *args, **kwargs: {"total": len(playlist)}
+
+        response = add_all_tracks_to_playlist(
+            None, mock_spotify, tracks, "user_id", SPOTIFY_PLAYLIST_URL, "playlist_id", False)
+
+        assert response["status"] == "success"
+        assert set(playlist) == set(tracks)
+        assert len(calls) == 4
+
+
+def test_add_tracks_with_retry_retries_failed_token_refresh(mocker, env_patch):
+    with app.app_context():
+        mocker.patch("utils.util.time.sleep")
+        mock_spotify = mocker.Mock()
+        mock_spotify.playlist_add_items.side_effect = [
+            SpotifyOauthError("error: Service Unavailable", error="Service Unavailable"),
+            playlist_add_items_response]
+
+        assert add_tracks_with_retry(mock_spotify, "playlist_id", sample_tracks_list) == playlist_add_items_response
+
+
+def test_add_tracks_with_retry_does_not_retry_revoked_login(mocker, env_patch):
+    with app.app_context():
+        mock_spotify = mocker.Mock()
+        mock_spotify.playlist_add_items.side_effect = SpotifyOauthError("revoked", error="invalid_grant")
+
+        with pytest.raises(SpotifyOauthError):
+            add_tracks_with_retry(mock_spotify, "playlist_id", sample_tracks_list)
+
+        assert mock_spotify.playlist_add_items.call_count == 1

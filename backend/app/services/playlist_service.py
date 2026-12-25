@@ -11,16 +11,13 @@ from classes.spotify_auth import SpotifyAuth
 from services.spotify_client import create_auth_manager_with_token
 from schemas.Playlist import Playlist
 from tasks import playlist_tasks
+from utils.constants import SHUFFLE_LOCK_TTL_SECONDS
 from utils.logger_utils import logErrorWithUser, logInfoWithUser
 
 SHUFFLED_PLAYLIST_PREFIX = "[Shuffled] "
 LIKED_TRACKS_PLAYLIST_ID = "likedTracks"
 TRACK_SHUFFLES_ATTRIBUTE_NAME = "track_shuffles"
 
-# The slowest shuffles finish in under 10 minutes. 15 minutes leaves headroom
-# for Spotify throttling while still keeping the time a crashed worker can
-# block a playlist short.
-SHUFFLE_LOCK_TTL_SECONDS = 15 * 60
 SHUFFLE_STATUS_IN_PROGRESS = "in_progress"
 
 

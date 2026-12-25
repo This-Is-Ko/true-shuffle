@@ -30,6 +30,7 @@ export const ERROR_MESSAGES = {
     SHUFFLE_STATE_FAILED: "Unable to get shuffle state. Please try again later",
     SHUFFLE_STATE_CHECK_FAILED: "Error while checking shuffle state. Please try again later",
     SHUFFLE_FAILED: "The shuffle could not be completed. Please try again later.",
+    NO_TRACKS: "There are no songs to shuffle in this playlist. Add some songs and try again.",
     PLAYLIST_SIZE_LIMIT: "Spotify's 10,000-track playlist limit was reached before the shuffle could finish. Please try again."
 };
 
