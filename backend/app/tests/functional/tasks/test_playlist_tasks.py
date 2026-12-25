@@ -97,6 +97,7 @@ def test_shuffle_playlist_shuffled_playlist_exists_success(mocker, env_patch):
     # The task fetches tracks for the source playlist, then the reuse path fetches
     # the tracks of the existing shuffled playlist. Each fetch pages until it hits
     # an empty page, so provide a populated page followed by an empty one per fetch.
+    # Finally the reuse path checks the length of the cleared playlist.
     mocker.patch.object(
         Spotify,
         "playlist_items",
@@ -105,6 +106,7 @@ def test_shuffle_playlist_shuffled_playlist_exists_success(mocker, env_patch):
             empty_all_user_playlists_response_sample,
             mock_tracks_response,
             empty_all_user_playlists_response_sample,
+            {"total": 0},
         ],
     )
     mocker.patch.object(Spotify, "current_user_playlists", return_value=all_user_playlists_response_sample)
@@ -170,7 +172,9 @@ def test_shuffle_playlist_playlist_tracks_empty_failure(mocker, env_patch):
 
     response = shuffle_playlist(spotify_auth_sample, "playlist_id", "playlist_name")
 
+    assert response["status"] == "error"
     assert response["error"] == "No tracks found for playlist playlist_id"
+    assert response["error_code"] == "no_tracks"
 
 
 def test_shuffle_playlist_records_success_event(mocker, env_patch):
@@ -280,6 +284,7 @@ def test_screate_playlist_from_liked_tracks_tracks_empty_failure(mocker, env_pat
 
     response = create_playlist_from_liked_tracks(spotify_auth_sample, "playlist_name")
 
+    assert response["status"] == "error"
     assert response["error"] == "No tracks found for user's liked songs"
 
 

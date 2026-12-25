@@ -202,6 +202,22 @@ describe("AllPlaylistsContainer (shuffle page body)", () => {
         expect(fetchShuffleState).toHaveBeenCalledTimes(1);
     });
 
+    test("explains when there are no songs to shuffle", async () => {
+        fetchShuffleState.mockResolvedValue({
+            data: { state: "FAILURE", error_code: "no_tracks" }
+        });
+
+        renderContainer({}, { selectedPlaylist: playlist });
+
+        expect(
+            await screen.findByText(
+                "There are no songs to shuffle in this playlist. Add some songs and try again.",
+                {},
+                { timeout: 4000 }
+            )
+        ).toBeInTheDocument();
+    });
+
     test("shows a generic error for other shuffle failures", async () => {
         fetchShuffleState.mockResolvedValue({
             data: { state: "FAILURE", error_code: "playlist_not_cleared" }

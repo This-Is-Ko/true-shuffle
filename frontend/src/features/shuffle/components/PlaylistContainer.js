@@ -36,6 +36,9 @@ const getShuffleErrorMessage = (stateData) => {
     if (stateData?.error_code === "playlist_size_limit") {
         return ERROR_MESSAGES.PLAYLIST_SIZE_LIMIT;
     }
+    if (stateData?.error_code === "no_tracks") {
+        return ERROR_MESSAGES.NO_TRACKS;
+    }
     return ERROR_MESSAGES.SHUFFLE_FAILED;
 };
 

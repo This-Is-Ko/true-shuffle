@@ -59,18 +59,18 @@ def shuffle_playlist(self, spotify_auth_dict: dict, playlist_id, playlist_name, 
         all_tracks = util.get_tracks_from_playlist(self, spotify_client, playlist_id, max_tracks=util.PLAYLIST_MAX_TRACKS)
         if not all_tracks:
             error_message = "No tracks found for playlist " + playlist_id
-            response = {"error": error_message}
+            response = {"status": "error", "error": error_message, "error_code": util.NO_TRACKS_ERROR_CODE}
             return response
 
         tracks_shuffled = len(all_tracks)
 
         # Check if user exists
-        me = spotify_client.me()
+        me = util.call_with_retry(spotify_client.me, "get Spotify user")
         user_id = me["id"] if me and me.get("id") else user_id
         user = database.find_user(user_id) if user_id else None
         if user is None:
             error_message = "No user found"
-            response = {"error": error_message}
+            response = {"status": "error", "error": error_message}
             return response
 
         util.update_task_progress(
@@ -82,7 +82,7 @@ def shuffle_playlist(self, spotify_auth_dict: dict, playlist_id, playlist_name, 
         random.shuffle(all_tracks)
 
         # Check if shuffled playlist exists
-        user_playlists = spotify_client.current_user_playlists()
+        user_playlists = util.call_with_retry(spotify_client.current_user_playlists, "get user playlists")
         shuffled_playlist_id = None
         shuffled_playlist_uri = None
         for playlist in user_playlists["items"]:
@@ -106,7 +106,9 @@ def shuffle_playlist(self, spotify_auth_dict: dict, playlist_id, playlist_name, 
             # Classic: create new playlist
             # Clean up existing shuffled playlist
             if shuffled_playlist_id is not None:
-                spotify_client.current_user_unfollow_playlist(shuffled_playlist_id)
+                util.call_with_retry(
+                    lambda: spotify_client.current_user_unfollow_playlist(shuffled_playlist_id),
+                    "unfollow existing shuffled playlist")
 
             response = util.create_new_playlist_with_tracks(
                 self,
@@ -183,7 +185,11 @@ def create_playlist_from_liked_tracks(self, spotify_auth_dict: dict, new_playlis
 
     all_tracks = util.get_tracks_from_playlist(self, spotify_client, LIKED_TRACKS_PLAYLIST_ID, max_tracks=util.PLAYLIST_MAX_TRACKS)
     if not all_tracks:
-        return {"error": "No tracks found for user's liked songs"}
+        return {
+            "status": "error",
+            "error": "No tracks found for user's liked songs",
+            "error_code": util.NO_TRACKS_ERROR_CODE
+        }
 
     today = date.today()
 

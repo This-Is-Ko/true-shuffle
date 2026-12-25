@@ -42,8 +42,9 @@ def get_celery_task_state(spotify_auth: SpotifyAuth, id: str, type: str):
                     "state": "FAILURE" if task_failed else result.state,
                     "result": task_result
                 }
-        if task_failed and task_result.get("error_code"):
-            response["error_code"] = task_result["error_code"]
+        if task_failed:
+            # Always send a code: the result is forgotten below, so clients must not poll again
+            response["error_code"] = task_result.get("error_code") or "task_failed"
         if correlation_id:
             response["correlation_id"] = correlation_id
         result.forget()
