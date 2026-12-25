@@ -1,4 +1,6 @@
+import logging
 import sys
+import threading
 import time
 from datetime import date, datetime, timezone
 from typing import List
@@ -9,12 +11,34 @@ from flask import current_app
 from database import database
 from services.spotify_client import create_spotify_client
 from utils import util, tracker_utils
+from utils.constants import (
+    SHUFFLE_LOCK_MAX_RENEWALS,
+    SHUFFLE_LOCK_RENEW_INTERVAL_SECONDS,
+    SHUFFLE_LOCK_TTL_SECONDS,
+)
 from utils.logger_utils import logWarning, logInfo, logError
 from classes.shuffle_type import Shuffle_Type
 
 SHUFFLED_PLAYLIST_PREFIX = "[Shuffled] "
 LIKED_TRACKS_PLAYLIST_ID = "likedTracks"
 TRACK_SHUFFLES_ATTRIBUTE_NAME = "track_shuffles"
+
+logger = logging.getLogger(__name__)
+
+
+def renew_shuffle_lock_until_stopped(stop_event: threading.Event, user_id, lock_key, task_id):
+    """
+    Keep a running shuffle's lock from expiring while it waits on Spotify retries.
+    Runs in its own thread, outside the Flask app context.
+    """
+    for _ in range(SHUFFLE_LOCK_MAX_RENEWALS):
+        if stop_event.wait(SHUFFLE_LOCK_RENEW_INTERVAL_SECONDS):
+            return
+        try:
+            if not database.renew_shuffle_lock(user_id, lock_key, task_id, SHUFFLE_LOCK_TTL_SECONDS):
+                return
+        except Exception as e:
+            logger.warning("Unable to renew shuffle lock: %s", e)
 
 
 @shared_task(bind=True, ignore_result=False, expires=60)
@@ -39,8 +63,17 @@ def shuffle_playlist(self, spotify_auth_dict: dict, playlist_id, playlist_name, 
     error_message = None
     tracks_shuffled = 0
     playlist_image_url = None
+    lock_key = SHUFFLED_PLAYLIST_PREFIX + playlist_name
+    stop_lock_renewal = threading.Event()
 
     try:
+        if lock_user_id and celery_task_id:
+            threading.Thread(
+                target=renew_shuffle_lock_until_stopped,
+                args=(stop_lock_renewal, lock_user_id, lock_key, celery_task_id),
+                daemon=True
+            ).start()
+
         spotify_client = create_spotify_client(current_app, spotify_auth_dict)
 
         # Fetch playlist details to get image URL
@@ -158,13 +191,14 @@ def shuffle_playlist(self, spotify_auth_dict: dict, playlist_id, playlist_name, 
         except Exception as e:
             current_app.logger.error("Unable to record shuffle event: " + str(e))
 
+        stop_lock_renewal.set()
         # Release the queue-time lock so the playlist can be shuffled again.
         # Locks also expire, so failing to release is not fatal.
         if lock_user_id and celery_task_id:
             try:
                 database.release_shuffle_lock(
                     lock_user_id,
-                    SHUFFLED_PLAYLIST_PREFIX + playlist_name,
+                    lock_key,
                     celery_task_id
                 )
             except Exception as e:

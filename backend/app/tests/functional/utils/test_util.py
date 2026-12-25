@@ -5,6 +5,7 @@ from tests import env_patch
 
 from spotipy import Spotify
 from spotipy.exceptions import SpotifyException
+from spotipy.oauth2 import SpotifyOauthError
 from database import database
 
 from tests.functional.helpers.mock_requests import *
@@ -582,3 +583,59 @@ def test_create_new_playlist_does_not_retry_timed_out_create(mocker, env_patch):
 
         assert response["status"] == "error"
         assert mock_create.call_count == 1
+
+
+def test_add_all_tracks_does_not_skip_batch_after_earlier_batch_was_added_twice(mocker, env_patch):
+    with app.app_context():
+        mocker.patch("utils.util.time.sleep")
+        mocker.patch("utils.util.update_task_progress")
+        tracks = [f"spotify:track:new{i}" for i in range(200)]
+        playlist = []
+        late_writes = []
+        calls = []
+
+        def add_items(playlist_id, batch):
+            calls.append(batch)
+            if len(calls) == 1:
+                # Times out, and is only applied after the batch has been sent again
+                late_writes.extend(batch)
+                raise requests.exceptions.ReadTimeout("timed out")
+            if len(calls) == 3:
+                raise BAD_GATEWAY
+            playlist.extend(batch)
+            playlist.extend(late_writes)
+            late_writes.clear()
+            return playlist_add_items_response
+
+        mock_spotify = mocker.Mock()
+        mock_spotify.playlist_add_items.side_effect = add_items
+        mock_spotify.playlist_items.side_effect = lambda *args, **kwargs: {"total": len(playlist)}
+
+        response = add_all_tracks_to_playlist(
+            None, mock_spotify, tracks, "user_id", SPOTIFY_PLAYLIST_URL, "playlist_id", False)
+
+        assert response["status"] == "success"
+        assert set(playlist) == set(tracks)
+        assert len(calls) == 4
+
+
+def test_add_tracks_with_retry_retries_failed_token_refresh(mocker, env_patch):
+    with app.app_context():
+        mocker.patch("utils.util.time.sleep")
+        mock_spotify = mocker.Mock()
+        mock_spotify.playlist_add_items.side_effect = [
+            SpotifyOauthError("error: Service Unavailable", error="Service Unavailable"),
+            playlist_add_items_response]
+
+        assert add_tracks_with_retry(mock_spotify, "playlist_id", sample_tracks_list) == playlist_add_items_response
+
+
+def test_add_tracks_with_retry_does_not_retry_revoked_login(mocker, env_patch):
+    with app.app_context():
+        mock_spotify = mocker.Mock()
+        mock_spotify.playlist_add_items.side_effect = SpotifyOauthError("revoked", error="invalid_grant")
+
+        with pytest.raises(SpotifyOauthError):
+            add_tracks_with_retry(mock_spotify, "playlist_id", sample_tracks_list)
+
+        assert mock_spotify.playlist_add_items.call_count == 1

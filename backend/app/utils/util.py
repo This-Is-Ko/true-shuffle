@@ -4,6 +4,7 @@ from typing import Callable, List, Optional
 from flask import current_app
 import spotipy
 from spotipy.exceptions import SpotifyException
+from spotipy.oauth2 import SpotifyOauthError
 from utils.logger_utils import logError, logInfo, logWarning, logOperationFailure
 
 LIKED_TRACKS_PLAYLIST_ID = "likedTracks"
@@ -17,6 +18,13 @@ SPOTIFY_MAX_ATTEMPTS = 6
 # Only these HTTP errors are transient enough to be worth retrying. Anything
 # else (e.g. a playlist that has reached Spotify's size limit) will fail again.
 RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+# Token refresh errors (RFC 6749) that mean the login or app setup is invalid. Any
+# other refresh error is an outage of Spotify's accounts service.
+PERMANENT_OAUTH_ERRORS = frozenset({
+    "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+    "unsupported_grant_type", "invalid_scope", "access_denied"
+})
 
 PLAYLIST_SIZE_LIMIT_ERROR_CODE = "playlist_size_limit"
 PLAYLIST_NOT_CLEARED_ERROR_CODE = "playlist_not_cleared"
@@ -255,7 +263,7 @@ def create_new_playlist_with_tracks(
         user_id = call_with_retry(spotify.me, "get Spotify user")["id"]
         context["user_id"] = user_id
         operation = "create_playlist"
-        # A timed out create may have succeeded, so only retry when Spotify reported an error
+        # A timed out create may have succeeded, so don't retry network failures
         new_playlist = call_with_retry(
             lambda: spotify.user_playlist_create(
                 user=user_id,
@@ -263,7 +271,7 @@ def create_new_playlist_with_tracks(
                 public=public_status,
                 description=playlist_description),
             "create playlist",
-            should_retry=lambda e: isinstance(e, SpotifyException) and is_retryable_error(e))
+            should_retry=lambda e: not isinstance(e, OSError) and is_retryable_error(e))
         new_playlist_id = new_playlist["id"]
         if new_playlist_id is None:
             operation = "create_playlist_missing_id"
@@ -434,12 +442,15 @@ def validate_tracks(track_list: List[str]) -> List[str]:
 
 def is_retryable_error(e: Exception) -> bool:
     """
-    Transient Spotify errors (rate limits and server errors) and network failures
-    (timeouts, connection resets) are worth retrying. Other errors, including a
-    playlist that has reached its size limit, are not.
+    Transient Spotify errors (rate limits and server errors), failed token refreshes
+    and network failures (timeouts, connection resets) are worth retrying. Other
+    errors, including a playlist that has reached its size limit, are not.
     """
     if isinstance(e, SpotifyException):
         return e.http_status in RETRYABLE_HTTP_STATUS_CODES
+    if isinstance(e, SpotifyOauthError):
+        # spotipy refreshes expired tokens inside API calls and drops the HTTP status
+        return e.error not in PERMANENT_OAUTH_ERRORS
     # requests' exceptions are all OSErrors
     return isinstance(e, OSError)
 
@@ -498,7 +509,8 @@ def add_tracks_with_retry(
         playlist_id: str,
         tracks: List[str],
         expected_total: Optional[int] = None,
-        max_attempts: int = SPOTIFY_MAX_ATTEMPTS):
+        max_attempts: int = SPOTIFY_MAX_ATTEMPTS,
+        on_resend: Optional[Callable[[], None]] = None):
     """
     Add tracks to a playlist, retrying transient failures.
 
@@ -506,6 +518,9 @@ def add_tracks_with_retry(
     sending the tracks again check whether the playlist has already reached
     expected_total, its length once these tracks are added. Without an
     expected_total the check is skipped.
+
+    on_resend is called whenever the tracks are sent again. The earlier request may
+    still be applied late, so the playlist's length can no longer be assumed.
     """
     already_sent = False
 
@@ -515,6 +530,8 @@ def add_tracks_with_retry(
             if get_playlist_total(spotify, playlist_id) >= expected_total:
                 logInfo(f"Tracks were already added to playlist {playlist_id}, not sending them again")
                 return {"snapshot_id": None}
+        if already_sent and on_resend is not None:
+            on_resend()
         already_sent = True
         return spotify.playlist_add_items(playlist_id, tracks)
 
@@ -534,6 +551,13 @@ def add_all_tracks_to_playlist(
         new_playlist_id: str,
         playlist_trimmed: bool,
         existing_total: Optional[int] = 0):
+    playlist_total = existing_total
+    length_uncertain = False
+
+    def mark_length_uncertain():
+        nonlocal length_uncertain
+        length_uncertain = True
+
     # Add 100 tracks per call
     calls_required = (len(tracks_to_add) + 99) // 100
     for i in range(calls_required):
@@ -541,10 +565,23 @@ def add_all_tracks_to_playlist(
         if not batch:
             continue
 
-        expected_total = None if existing_total is None else existing_total + i * 100 + len(batch)
+        if length_uncertain:
+            # An earlier batch was sent more than once and may have been added twice.
+            # Read the real length, or this batch could be mistaken for already added.
+            try:
+                playlist_total = call_with_retry(
+                    lambda: get_playlist_total(spotify, new_playlist_id),
+                    "get playlist length",
+                    should_retry=is_retryable_playlist_write_error)
+            except Exception as e:
+                logWarning(f"Unable to check length of playlist {new_playlist_id}: {str(e)}")
+                playlist_total = None
+
+        expected_total = None if playlist_total is None else playlist_total + len(batch)
         try:
             add_items_response = add_tracks_with_retry(
-                spotify, new_playlist_id, batch, expected_total=expected_total)
+                spotify, new_playlist_id, batch, expected_total=expected_total,
+                on_resend=mark_length_uncertain)
         except Exception as e:
             logOperationFailure(
                 "add_tracks_batch",
@@ -577,6 +614,7 @@ def add_all_tracks_to_playlist(
                 "status": "error",
                 "error": "Unable to add tracks to playlist " + new_playlist_id
             }
+        playlist_total = expected_total
 
         if i == calls_required - 1:
             update_task_progress(
