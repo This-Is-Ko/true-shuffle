@@ -164,9 +164,11 @@ def queue_create_shuffled_playlist(spotify_auth: SpotifyAuth, playlist_id, playl
             }
 
     try:
-        result = playlist_tasks.shuffle_playlist.delay(
-            spotify_auth.to_dict(), playlist_id, playlist_name, correlation_id,
-            shuffle_type.value, task_id=task_id)
+        # task_id is a Celery option, which delay() would pass to the task itself
+        result = playlist_tasks.shuffle_playlist.apply_async(
+            args=(spotify_auth.to_dict(), playlist_id, playlist_name, correlation_id,
+                  shuffle_type.value),
+            task_id=task_id)
     except Exception:
         if lock_acquired:
             database.release_shuffle_lock(user_id, lock_key, task_id)

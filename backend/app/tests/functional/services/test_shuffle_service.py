@@ -86,7 +86,7 @@ class MockAsyncResult:
 
 def test_queue_shuffle_playlist_success(mocker, client, env_patch):
     mocker.patch.object(SpotifyOAuth, "validate_token", return_value=spotify_auth_sample)
-    mocker.patch("tasks.playlist_tasks.shuffle_playlist.delay", return_value=MockAsyncResult("test_id"))
+    mocker.patch("tasks.playlist_tasks.shuffle_playlist.apply_async", return_value=MockAsyncResult("test_id"))
     mocker.patch.object(database, "acquire_shuffle_lock", return_value=True)
     mocker.patch.object(database, "release_shuffle_lock", return_value=None)
     mocker.patch.object(database, "find_session",
@@ -144,8 +144,8 @@ def test_queue_shuffle_playlist_success(mocker, client, env_patch):
 
 def test_queue_create_shuffled_playlist_already_running_returns_existing_task(mocker, env_patch):
     with app.app_context():
-        mock_delay = mocker.patch("tasks.playlist_tasks.shuffle_playlist.delay",
-                                  return_value=MockAsyncResult("test_id"))
+        mock_apply_async = mocker.patch("tasks.playlist_tasks.shuffle_playlist.apply_async",
+                                        return_value=MockAsyncResult("test_id"))
         mock_acquire = mocker.patch.object(database, "acquire_shuffle_lock", return_value=False)
         mocker.patch.object(database, "find_shuffle_lock",
                             return_value={"task_id": "running_task_id"})
@@ -161,16 +161,35 @@ def test_queue_create_shuffled_playlist_already_running_returns_existing_task(mo
             "shuffle_task_id": "running_task_id"
         }
         # A duplicate shuffle must not be queued
-        mock_delay.assert_not_called()
+        mock_apply_async.assert_not_called()
         # The lock is taken with the configured TTL, not one that can expire
         # while the slowest shuffles are still running.
         assert mock_acquire.call_args[0][3] == playlist_service.SHUFFLE_LOCK_TTL_SECONDS
         assert playlist_service.SHUFFLE_LOCK_TTL_SECONDS > 10 * 60
 
 
+def test_queue_create_shuffled_playlist_queues_task_with_lock_task_id(mocker, env_patch):
+    with app.app_context():
+        # Only mock publishing, so Celery still checks the arguments against the
+        # real task signature.
+        mock_send = mocker.patch("celery.app.base.Celery.send_task",
+                                 side_effect=lambda *args, **kwargs: MockAsyncResult(id=kwargs["task_id"]))
+        mock_acquire = mocker.patch.object(database, "acquire_shuffle_lock", return_value=True)
+
+        response = playlist_service.queue_create_shuffled_playlist(
+            SpotifyAuth(user_id="user_id"),
+            "playlist_id",
+            "playlist_name",
+            Shuffle_Type.REUSE_EXISTING_PLAYLIST)
+
+        mock_send.assert_called_once()
+        lock_task_id = mock_acquire.call_args[0][2]
+        assert response == {"shuffle_task_id": lock_task_id}
+
+
 def test_queue_create_shuffled_playlist_releases_lock_when_queueing_fails(mocker, env_patch):
     with app.app_context():
-        mocker.patch("tasks.playlist_tasks.shuffle_playlist.delay",
+        mocker.patch("tasks.playlist_tasks.shuffle_playlist.apply_async",
                      side_effect=Exception("broker unavailable"))
         mocker.patch.object(database, "acquire_shuffle_lock", return_value=True)
         mock_release = mocker.patch.object(database, "release_shuffle_lock", return_value=None)
